@@ -11,8 +11,11 @@ import (
 	"sync"
 )
 
-// Standard FIDO Alliance USB HID Usage Page and Usage values (CTAPHID §4).
+// Standard USB HID Usage Page and Usage values (USB HID / CTAPHID).
 const (
+	UsagePageGenericDesktop uint16 = 0x01
+	UsageKeyboard           uint16 = 0x06
+
 	UsagePageFIDO uint16 = 0xF1D0
 	UsageFIDO     uint16 = 0x01
 )
@@ -34,23 +37,30 @@ var (
 
 // DeviceInfo describes an attached USB HID interface.
 type DeviceInfo struct {
-	Path            string `json:"path"`
-	VendorID        uint16 `json:"vendor_id"`
-	ProductID       uint16 `json:"product_id"`
-	UsagePage       uint16 `json:"usage_page"`
-	Usage           uint16 `json:"usage"`
-	Manufacturer    string `json:"manufacturer,omitempty"`
-	Product         string `json:"product,omitempty"`
-	Serial          string `json:"serial,omitempty"`
-	InputReportLen  int    `json:"input_report_len"`
-	OutputReportLen int    `json:"output_report_len"`
-	HasReportIDs    bool   `json:"has_report_ids,omitempty"`
+	Path             string `json:"path"`
+	VendorID         uint16 `json:"vendor_id"`
+	ProductID        uint16 `json:"product_id"`
+	UsagePage        uint16 `json:"usage_page"`
+	Usage            uint16 `json:"usage"`
+	Manufacturer     string `json:"manufacturer,omitempty"`
+	Product          string `json:"product,omitempty"`
+	Serial           string `json:"serial,omitempty"`
+	InputReportLen   int    `json:"input_report_len"`
+	OutputReportLen  int    `json:"output_report_len"`
+	FeatureReportLen int    `json:"feature_report_len,omitempty"`
+	HasReportIDs     bool   `json:"has_report_ids,omitempty"`
 }
 
 // IsFIDO reports whether d advertises the FIDO Alliance HID Usage Page (0xF1D0)
 // and Usage (0x01).
 func (d DeviceInfo) IsFIDO() bool {
 	return d.UsagePage == UsagePageFIDO && d.Usage == UsageFIDO
+}
+
+// IsKeyboard reports whether d advertises the Generic Desktop Keyboard HID
+// Usage Page (0x01) and Usage (0x06).
+func (d DeviceInfo) IsKeyboard() bool {
+	return d.UsagePage == UsagePageGenericDesktop && d.Usage == UsageKeyboard
 }
 
 // String returns a concise human-readable description of d.
@@ -70,6 +80,16 @@ type Device interface {
 	Read(ctx context.Context, buf []byte) (int, error)
 	Write(ctx context.Context, report []byte) (int, error)
 	Close() error
+}
+
+// FeatureReportDevice is an optional extension of [Device] for USB HID devices
+// that exchange synchronous HID Feature Reports (such as YubiKey OTP over USB HID).
+// Callers must place the HID Report ID in byte 0 of buf/report (0x00 for devices
+// without numbered reports).
+type FeatureReportDevice interface {
+	Device
+	GetFeatureReport(buf []byte) (int, error)
+	SendFeatureReport(report []byte) (int, error)
 }
 
 // Backend implements OS-specific HID enumeration and opening.

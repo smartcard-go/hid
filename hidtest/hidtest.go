@@ -17,6 +17,12 @@ import (
 // more incoming response packets queued for Read.
 type PacketHandler func(report []byte) ([][]byte, error)
 
+// FeatureHandler handles synchronous HID Feature Report exchanges.
+type FeatureHandler interface {
+	GetFeatureReport(buf []byte) (int, error)
+	SendFeatureReport(report []byte) (int, error)
+}
+
 // Service is a thread-safe in-memory USB HID backend installed via [Use].
 type Service struct {
 	mu      sync.Mutex
@@ -27,6 +33,7 @@ type Service struct {
 type fakeEntry struct {
 	info    hid.DeviceInfo
 	handler PacketHandler
+	feature FeatureHandler
 }
 
 // Use installs a fresh in-memory HID [Service] as the default backend for the
@@ -45,6 +52,12 @@ func Use(t testing.TB) *Service {
 
 // AddDevice registers a virtual HID device with the service.
 func (s *Service) AddDevice(info hid.DeviceInfo, handler PacketHandler) {
+	s.AddFeatureDevice(info, handler, nil)
+}
+
+// AddFeatureDevice registers a virtual HID device supporting both interrupt
+// reports and synchronous HID Feature Reports.
+func (s *Service) AddFeatureDevice(info hid.DeviceInfo, handler PacketHandler, feature FeatureHandler) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if info.InputReportLen == 0 {
@@ -56,7 +69,7 @@ func (s *Service) AddDevice(info hid.DeviceInfo, handler PacketHandler) {
 	if _, exists := s.devices[info.Path]; !exists {
 		s.order = append(s.order, info.Path)
 	}
-	s.devices[info.Path] = &fakeEntry{info: info, handler: handler}
+	s.devices[info.Path] = &fakeEntry{info: info, handler: handler, feature: feature}
 }
 
 // RemoveDevice unregisters the virtual HID device at path.
@@ -91,6 +104,7 @@ func (s *Service) Open(path string) (hid.Device, error) {
 	return &fakeDevice{
 		info:    e.info,
 		handler: e.handler,
+		feature: e.feature,
 		inCh:    make(chan []byte, 256),
 		doneCh:  make(chan struct{}),
 	}, nil
@@ -100,6 +114,7 @@ type fakeDevice struct {
 	mu      sync.Mutex
 	info    hid.DeviceInfo
 	handler PacketHandler
+	feature FeatureHandler
 	inCh    chan []byte
 	doneCh  chan struct{}
 	closed  bool
@@ -146,6 +161,34 @@ func (d *fakeDevice) Write(ctx context.Context, report []byte) (int, error) {
 		}
 	}
 	return len(report), nil
+}
+
+func (d *fakeDevice) GetFeatureReport(buf []byte) (int, error) {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return 0, hid.ErrClosed
+	}
+	f := d.feature
+	d.mu.Unlock()
+	if f == nil {
+		return 0, hid.ErrUnsupported
+	}
+	return f.GetFeatureReport(buf)
+}
+
+func (d *fakeDevice) SendFeatureReport(report []byte) (int, error) {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return 0, hid.ErrClosed
+	}
+	f := d.feature
+	d.mu.Unlock()
+	if f == nil {
+		return 0, hid.ErrUnsupported
+	}
+	return f.SendFeatureReport(bytes.Clone(report))
 }
 
 func (d *fakeDevice) Close() error {

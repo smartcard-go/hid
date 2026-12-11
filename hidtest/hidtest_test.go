@@ -51,3 +51,53 @@ func TestHidtestEnumerateAndIO(t *testing.T) {
 		t.Fatalf("Read = (%q, %v), want echo:ping", buf[:n], err)
 	}
 }
+
+type memFeature struct {
+	last []byte
+}
+
+func (m *memFeature) SendFeatureReport(report []byte) (int, error) {
+	m.last = bytes.Clone(report)
+	return len(report), nil
+}
+
+func (m *memFeature) GetFeatureReport(buf []byte) (int, error) {
+	return copy(buf, m.last), nil
+}
+
+func TestHidtestFeatureReports(t *testing.T) {
+	svc := hidtest.Use(t)
+	svc.AddFeatureDevice(hid.DeviceInfo{
+		Path:             "/dev/hidraw2",
+		VendorID:         0x1050,
+		ProductID:        0x0407,
+		UsagePage:        hid.UsagePageGenericDesktop,
+		Usage:            hid.UsageKeyboard,
+		FeatureReportLen: 8,
+		Product:          "Virtual Keyboard",
+	}, nil, &memFeature{})
+
+	kbds, err := hid.Enumerate(func(d hid.DeviceInfo) bool { return d.IsKeyboard() })
+	if err != nil || len(kbds) != 1 || kbds[0].Path != "/dev/hidraw2" {
+		t.Fatalf("Enumerate keyboard = (%+v, %v)", kbds, err)
+	}
+
+	dev, err := hid.Open("/dev/hidraw2")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = dev.Close() }()
+
+	fdev, ok := dev.(hid.FeatureReportDevice)
+	if !ok {
+		t.Fatal("device does not implement hid.FeatureReportDevice")
+	}
+	want := []byte{0x00, 1, 2, 3, 4, 5, 6, 7, 8}
+	if n, err := fdev.SendFeatureReport(want); err != nil || n != len(want) {
+		t.Fatalf("SendFeatureReport = (%d, %v)", n, err)
+	}
+	got := make([]byte, 9)
+	if n, err := fdev.GetFeatureReport(got); err != nil || n != len(want) || !bytes.Equal(got, want) {
+		t.Fatalf("GetFeatureReport = (%d, %v, %x), want %x", n, err, got, want)
+	}
+}

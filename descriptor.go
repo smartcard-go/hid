@@ -5,15 +5,17 @@ import "encoding/binary"
 // ReportDescriptorInfo summarizes the top-level HID collection and report sizes
 // parsed from a raw USB HID report descriptor (USB HID 1.11 §6.2.2).
 type ReportDescriptorInfo struct {
-	UsagePage       uint16
-	Usage           uint16
-	InputReportLen  int
-	OutputReportLen int
-	HasReportIDs    bool
+	UsagePage        uint16
+	Usage            uint16
+	InputReportLen   int
+	OutputReportLen  int
+	FeatureReportLen int
+	HasReportIDs     bool
 }
 
 // ParseReportDescriptor parses a raw USB HID report descriptor and extracts the
-// primary UsagePage, Usage, InputReportLen, OutputReportLen, and Report ID usage.
+// primary UsagePage, Usage, InputReportLen, OutputReportLen, FeatureReportLen,
+// and Report ID usage.
 func ParseReportDescriptor(desc []byte) ReportDescriptorInfo {
 	var info ReportDescriptorInfo
 	var (
@@ -23,6 +25,7 @@ func ParseReportDescriptor(desc []byte) ReportDescriptorInfo {
 		reportCount uint32
 		inBits      uint32
 		outBits     uint32
+		featBits    uint32
 		gotTopUsage bool
 	)
 
@@ -75,6 +78,8 @@ func ParseReportDescriptor(desc []byte) ReportDescriptorInfo {
 					info.Usage = usage
 					gotTopUsage = true
 				}
+			case 0x0B: // Feature
+				featBits += reportSize * reportCount
 			}
 		case 1: // Global items
 			switch tag {
@@ -105,6 +110,9 @@ func ParseReportDescriptor(desc []byte) ReportDescriptorInfo {
 	}
 	if outBits > 0 {
 		info.OutputReportLen = int((outBits + 7) / 8)
+	}
+	if featBits > 0 {
+		info.FeatureReportLen = int((featBits + 7) / 8)
 	}
 	return info
 }

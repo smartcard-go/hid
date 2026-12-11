@@ -43,6 +43,7 @@ var (
 	ioHIDDeviceOpen                        func(device uintptr, options uint32) int32
 	ioHIDDeviceClose                       func(device uintptr, options uint32) int32
 	ioHIDDeviceSetReport                   func(device uintptr, reportType int32, reportID int64, report *byte, reportLength int64) int32
+	ioHIDDeviceGetReport                   func(device uintptr, reportType int32, reportID int64, report *byte, reportLength *int64) int32
 	ioHIDDeviceScheduleWithRunLoop         func(device, runLoop, mode uintptr)
 	ioHIDDeviceUnscheduleFromRunLoop       func(device, runLoop, mode uintptr)
 	ioHIDDeviceRegisterInputReportCallback func(device uintptr, report *byte, reportLength int64, callback, context uintptr)
@@ -54,9 +55,10 @@ var (
 )
 
 const (
-	kCFStringEncodingUTF8  = 0x08000100
-	kCFNumberSInt32Type    = 3
-	kIOHIDReportTypeOutput = 1
+	kCFStringEncodingUTF8   = 0x08000100
+	kCFNumberSInt32Type     = 3
+	kIOHIDReportTypeOutput  = 1
+	kIOHIDReportTypeFeature = 2
 )
 
 func initDarwinHID() error {
@@ -95,6 +97,7 @@ func initDarwinHID() error {
 		purego.RegisterLibFunc(&ioHIDDeviceOpen, iokit, "IOHIDDeviceOpen")
 		purego.RegisterLibFunc(&ioHIDDeviceClose, iokit, "IOHIDDeviceClose")
 		purego.RegisterLibFunc(&ioHIDDeviceSetReport, iokit, "IOHIDDeviceSetReport")
+		purego.RegisterLibFunc(&ioHIDDeviceGetReport, iokit, "IOHIDDeviceGetReport")
 		purego.RegisterLibFunc(&ioHIDDeviceScheduleWithRunLoop, iokit, "IOHIDDeviceScheduleWithRunLoop")
 		purego.RegisterLibFunc(&ioHIDDeviceUnscheduleFromRunLoop, iokit, "IOHIDDeviceUnscheduleFromRunLoop")
 		purego.RegisterLibFunc(&ioHIDDeviceRegisterInputReportCallback, iokit, "IOHIDDeviceRegisterInputReportCallback")
@@ -214,6 +217,7 @@ func darwinDeviceInfo(dev uintptr, entryID uint64) DeviceInfo {
 	usage := uint16(darwinIntProp(dev, "PrimaryUsage"))
 	inLen := int(darwinIntProp(dev, "MaxInputReportSize"))
 	outLen := int(darwinIntProp(dev, "MaxOutputReportSize"))
+	featLen := int(darwinIntProp(dev, "MaxFeatureReportSize"))
 	if inLen <= 0 {
 		inLen = 64
 	}
@@ -222,16 +226,17 @@ func darwinDeviceInfo(dev uintptr, entryID uint64) DeviceInfo {
 	}
 	path := fmt.Sprintf("iokit://%04x:%04x/%x/%x:%x", vid, pid, entryID, usagePage, usage)
 	return DeviceInfo{
-		Path:            path,
-		VendorID:        vid,
-		ProductID:       pid,
-		UsagePage:       usagePage,
-		Usage:           usage,
-		Manufacturer:    darwinStrProp(dev, "Manufacturer"),
-		Product:         darwinStrProp(dev, "Product"),
-		Serial:          darwinStrProp(dev, "SerialNumber"),
-		InputReportLen:  inLen,
-		OutputReportLen: outLen,
+		Path:             path,
+		VendorID:         vid,
+		ProductID:        pid,
+		UsagePage:        usagePage,
+		Usage:            usage,
+		Manufacturer:     darwinStrProp(dev, "Manufacturer"),
+		Product:          darwinStrProp(dev, "Product"),
+		Serial:           darwinStrProp(dev, "SerialNumber"),
+		InputReportLen:   inLen,
+		OutputReportLen:  outLen,
+		FeatureReportLen: featLen,
 	}
 }
 
@@ -349,6 +354,60 @@ func (d *darwinDevice) Write(ctx context.Context, report []byte) (int, error) {
 		payload = report[1:]
 	}
 	rc := ioHIDDeviceSetReport(d.dev, kIOHIDReportTypeOutput, reportID, &payload[0], int64(len(payload)))
+	if rc != 0 {
+		return 0, fmt.Errorf("hid: IOHIDDeviceSetReport failed: 0x%x", uint32(rc))
+	}
+	return len(report), nil
+}
+
+func (d *darwinDevice) GetFeatureReport(buf []byte) (int, error) {
+	if len(buf) == 0 {
+		return 0, fmt.Errorf("hid: empty feature report buffer")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return 0, ErrClosed
+	}
+	reportID := int64(buf[0])
+	if reportID == 0 {
+		if len(buf) < 2 {
+			return 0, fmt.Errorf("hid: feature report buffer too short")
+		}
+		reportLen := int64(len(buf) - 1)
+		rc := ioHIDDeviceGetReport(d.dev, kIOHIDReportTypeFeature, 0, &buf[1], &reportLen)
+		if rc != 0 {
+			return 0, fmt.Errorf("hid: IOHIDDeviceGetReport failed: 0x%x", uint32(rc))
+		}
+		buf[0] = 0
+		return int(reportLen) + 1, nil
+	}
+	reportLen := int64(len(buf))
+	rc := ioHIDDeviceGetReport(d.dev, kIOHIDReportTypeFeature, reportID, &buf[0], &reportLen)
+	if rc != 0 {
+		return 0, fmt.Errorf("hid: IOHIDDeviceGetReport failed: 0x%x", uint32(rc))
+	}
+	return int(reportLen), nil
+}
+
+func (d *darwinDevice) SendFeatureReport(report []byte) (int, error) {
+	if len(report) == 0 {
+		return 0, fmt.Errorf("hid: empty feature report")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return 0, ErrClosed
+	}
+	reportID := int64(report[0])
+	payload := report
+	if reportID == 0 {
+		if len(report) < 2 {
+			return 0, fmt.Errorf("hid: empty feature report payload")
+		}
+		payload = report[1:]
+	}
+	rc := ioHIDDeviceSetReport(d.dev, kIOHIDReportTypeFeature, reportID, &payload[0], int64(len(payload)))
 	if rc != 0 {
 		return 0, fmt.Errorf("hid: IOHIDDeviceSetReport failed: 0x%x", uint32(rc))
 	}

@@ -24,6 +24,14 @@ const (
 	hidMaxDescSize   = 4096
 )
 
+func hidiocSFeature(n int) uintptr {
+	return 0xC0004806 | (uintptr(n) << 16) // _IOWR('H', 0x06, byte[n])
+}
+
+func hidiocGFeature(n int) uintptr {
+	return 0xC0004807 | (uintptr(n) << 16) // _IOWR('H', 0x07, byte[n])
+}
+
 type hidrawReportDescriptor struct {
 	Size  uint32
 	Value [hidMaxDescSize]byte
@@ -113,6 +121,9 @@ func applyDescriptor(info *DeviceInfo, rawDesc []byte) {
 	}
 	if parsed.OutputReportLen > 0 {
 		info.OutputReportLen = parsed.OutputReportLen
+	}
+	if parsed.FeatureReportLen > 0 {
+		info.FeatureReportLen = parsed.FeatureReportLen
 	}
 	info.HasReportIDs = parsed.HasReportIDs
 }
@@ -230,6 +241,38 @@ func (d *linuxDevice) Write(ctx context.Context, report []byte) (int, error) {
 		n--
 	}
 	return n, nil
+}
+
+func (d *linuxDevice) GetFeatureReport(buf []byte) (int, error) {
+	if len(buf) == 0 {
+		return 0, errors.New("hid: empty feature report buffer")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return 0, ErrClosed
+	}
+	r1, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(d.fd), hidiocGFeature(len(buf)), uintptr(unsafe.Pointer(&buf[0])))
+	if errno != 0 {
+		return 0, fmt.Errorf("hid: HIDIOCGFEATURE: %w", errno)
+	}
+	return int(r1), nil
+}
+
+func (d *linuxDevice) SendFeatureReport(report []byte) (int, error) {
+	if len(report) == 0 {
+		return 0, errors.New("hid: empty feature report")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return 0, ErrClosed
+	}
+	r1, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(d.fd), hidiocSFeature(len(report)), uintptr(unsafe.Pointer(&report[0])))
+	if errno != 0 {
+		return 0, fmt.Errorf("hid: HIDIOCSFEATURE: %w", errno)
+	}
+	return int(r1), nil
 }
 
 func (d *linuxDevice) Close() error {

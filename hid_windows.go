@@ -28,6 +28,8 @@ var (
 	procHidDGetManufacturerString  = modHID.NewProc("HidD_GetManufacturerString")
 	procHidDGetProductString       = modHID.NewProc("HidD_GetProductString")
 	procHidDGetSerialNumberString  = modHID.NewProc("HidD_GetSerialNumberString")
+	procHidDGetFeature             = modHID.NewProc("HidD_GetFeature")
+	procHidDSetFeature             = modHID.NewProc("HidD_SetFeature")
 )
 
 const (
@@ -170,6 +172,9 @@ func inspectWindowsHID(path string) (DeviceInfo, bool) {
 			if caps.outputReportByteLength > 1 {
 				info.OutputReportLen = int(caps.outputReportByteLength) - 1
 			}
+			if caps.featureReportByteLength > 1 {
+				info.FeatureReportLen = int(caps.featureReportByteLength) - 1
+			}
 		}
 		_, _, _ = procHidDFreePreparsedData.Call(preparsed)
 	}
@@ -265,6 +270,41 @@ func (d *windowsDevice) Write(ctx context.Context, report []byte) (int, error) {
 		return int(n) - 1, nil
 	}
 	return int(n), nil
+}
+
+func (d *windowsDevice) GetFeatureReport(buf []byte) (int, error) {
+	if len(buf) == 0 {
+		return 0, fmt.Errorf("hid: empty feature report buffer")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return 0, ErrClosed
+	}
+	r, _, err := procHidDGetFeature.Call(uintptr(d.h), uintptr(unsafe.Pointer(&buf[0])), uintptr(uint32(len(buf))))
+	if r == 0 {
+		return 0, fmt.Errorf("hid: HidD_GetFeature: %w", err)
+	}
+	if d.info.FeatureReportLen > 0 && d.info.FeatureReportLen+1 < len(buf) {
+		return d.info.FeatureReportLen + 1, nil
+	}
+	return len(buf), nil
+}
+
+func (d *windowsDevice) SendFeatureReport(report []byte) (int, error) {
+	if len(report) == 0 {
+		return 0, fmt.Errorf("hid: empty feature report")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return 0, ErrClosed
+	}
+	r, _, err := procHidDSetFeature.Call(uintptr(d.h), uintptr(unsafe.Pointer(&report[0])), uintptr(uint32(len(report))))
+	if r == 0 {
+		return 0, fmt.Errorf("hid: HidD_SetFeature: %w", err)
+	}
+	return len(report), nil
 }
 
 func (d *windowsDevice) Close() error {
