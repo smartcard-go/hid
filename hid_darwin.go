@@ -5,14 +5,19 @@ package hid
 import (
 	"context"
 	"fmt"
-	"strconv"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
 )
 
 // Pure-Go macOS IOKit + CoreFoundation HID backend using ebitengine/purego (CGO_ENABLED=0).
+//
+// Enumeration uses IOServiceGetMatchingServices("IOHIDDevice") + IOHIDDeviceCreate
+// rather than IOHIDManagerOpen with a wildcard match so macOS TCC Input Monitoring
+// is never triggered by keyboards or mice when discovering FIDO keys (0xF1D0).
 var (
 	darwinInitOnce sync.Once
 	darwinInitErr  error
@@ -20,32 +25,37 @@ var (
 	cfStringCreateWithCString func(alloc uintptr, cStr string, encoding uint32) uintptr
 	cfStringGetCString        func(str uintptr, buf *byte, bufSize int64, encoding uint32) bool
 	cfNumberGetValue          func(num uintptr, theType int64, valPtr unsafe.Pointer) bool
-	cfSetGetCount             func(set uintptr) int64
-	cfSetGetValues            func(set uintptr, values *uintptr)
+	cfGetTypeID               func(cf uintptr) uintptr
+	cfStringGetTypeID         func() uintptr
+	cfNumberGetTypeID         func() uintptr
 	cfRelease                 func(cf uintptr)
 	cfRunLoopGetCurrent       func() uintptr
 	cfRunLoopRunInMode        func(mode uintptr, seconds float64, returnAfterSourceHandled bool) int32
 	cfRunLoopStop             func(rl uintptr)
 
-	ioHIDManagerCreate                    func(allocator uintptr, options uint32) uintptr
-	ioHIDManagerSetDeviceMatching         func(manager, matching uintptr)
-	ioHIDManagerOpen                      func(manager uintptr, options uint32) int32
-	ioHIDManagerClose                     func(manager uintptr, options uint32) int32
-	ioHIDManagerCopyDevices               func(manager uintptr) uintptr
-	ioHIDDeviceGetProperty                func(device, key uintptr) uintptr
-	ioHIDDeviceOpen                       func(device uintptr, options uint32) int32
-	ioHIDDeviceClose                      func(device uintptr, options uint32) int32
-	ioHIDDeviceSetReport                  func(device uintptr, reportType int32, reportID int64, report *byte, reportLength int64) int32
-	ioHIDDeviceScheduleWithRunLoop        func(device, runLoop, mode uintptr)
-	ioHIDDeviceUnscheduleFromRunLoop      func(device, runLoop, mode uintptr)
+	ioServiceMatching                      func(name string) uintptr
+	ioServiceGetMatchingServices           func(mainPort uint32, matching uintptr, existing *uint32) int32
+	ioIteratorNext                         func(iterator uint32) uint32
+	ioObjectRelease                        func(object uint32) int32
+	ioRegistryEntryGetRegistryEntryID      func(entry uint32, entryID *uint64) int32
+	ioHIDDeviceCreate                      func(allocator uintptr, service uint32) uintptr
+	ioHIDDeviceGetProperty                 func(device uintptr, key uintptr) uintptr
+	ioHIDDeviceOpen                        func(device uintptr, options uint32) int32
+	ioHIDDeviceClose                       func(device uintptr, options uint32) int32
+	ioHIDDeviceSetReport                   func(device uintptr, reportType int32, reportID int64, report *byte, reportLength int64) int32
+	ioHIDDeviceScheduleWithRunLoop         func(device, runLoop, mode uintptr)
+	ioHIDDeviceUnscheduleFromRunLoop       func(device, runLoop, mode uintptr)
 	ioHIDDeviceRegisterInputReportCallback func(device uintptr, report *byte, reportLength int64, callback, context uintptr)
 
 	kCFRunLoopDefaultMode uintptr
+	darwinInputCB         uintptr
+	darwinDevices         sync.Map // uintptr handle -> *darwinDevice
+	darwinNextHandle      atomic.Uintptr
 )
 
 const (
-	kCFStringEncodingUTF8 = 0x08000100
-	kCFNumberSInt32Type   = 3
+	kCFStringEncodingUTF8  = 0x08000100
+	kCFNumberSInt32Type    = 3
 	kIOHIDReportTypeOutput = 1
 )
 
@@ -65,8 +75,9 @@ func initDarwinHID() error {
 		purego.RegisterLibFunc(&cfStringCreateWithCString, cf, "CFStringCreateWithCString")
 		purego.RegisterLibFunc(&cfStringGetCString, cf, "CFStringGetCString")
 		purego.RegisterLibFunc(&cfNumberGetValue, cf, "CFNumberGetValue")
-		purego.RegisterLibFunc(&cfSetGetCount, cf, "CFSetGetCount")
-		purego.RegisterLibFunc(&cfSetGetValues, cf, "CFSetGetValues")
+		purego.RegisterLibFunc(&cfGetTypeID, cf, "CFGetTypeID")
+		purego.RegisterLibFunc(&cfStringGetTypeID, cf, "CFStringGetTypeID")
+		purego.RegisterLibFunc(&cfNumberGetTypeID, cf, "CFNumberGetTypeID")
 		purego.RegisterLibFunc(&cfRelease, cf, "CFRelease")
 		purego.RegisterLibFunc(&cfRunLoopGetCurrent, cf, "CFRunLoopGetCurrent")
 		purego.RegisterLibFunc(&cfRunLoopRunInMode, cf, "CFRunLoopRunInMode")
@@ -74,11 +85,12 @@ func initDarwinHID() error {
 
 		kCFRunLoopDefaultMode = cfStringCreateWithCString(0, "kCFRunLoopDefaultMode", kCFStringEncodingUTF8)
 
-		purego.RegisterLibFunc(&ioHIDManagerCreate, iokit, "IOHIDManagerCreate")
-		purego.RegisterLibFunc(&ioHIDManagerSetDeviceMatching, iokit, "IOHIDManagerSetDeviceMatching")
-		purego.RegisterLibFunc(&ioHIDManagerOpen, iokit, "IOHIDManagerOpen")
-		purego.RegisterLibFunc(&ioHIDManagerClose, iokit, "IOHIDManagerClose")
-		purego.RegisterLibFunc(&ioHIDManagerCopyDevices, iokit, "IOHIDManagerCopyDevices")
+		purego.RegisterLibFunc(&ioServiceMatching, iokit, "IOServiceMatching")
+		purego.RegisterLibFunc(&ioServiceGetMatchingServices, iokit, "IOServiceGetMatchingServices")
+		purego.RegisterLibFunc(&ioIteratorNext, iokit, "IOIteratorNext")
+		purego.RegisterLibFunc(&ioObjectRelease, iokit, "IOObjectRelease")
+		purego.RegisterLibFunc(&ioRegistryEntryGetRegistryEntryID, iokit, "IORegistryEntryGetRegistryEntryID")
+		purego.RegisterLibFunc(&ioHIDDeviceCreate, iokit, "IOHIDDeviceCreate")
 		purego.RegisterLibFunc(&ioHIDDeviceGetProperty, iokit, "IOHIDDeviceGetProperty")
 		purego.RegisterLibFunc(&ioHIDDeviceOpen, iokit, "IOHIDDeviceOpen")
 		purego.RegisterLibFunc(&ioHIDDeviceClose, iokit, "IOHIDDeviceClose")
@@ -86,110 +98,118 @@ func initDarwinHID() error {
 		purego.RegisterLibFunc(&ioHIDDeviceScheduleWithRunLoop, iokit, "IOHIDDeviceScheduleWithRunLoop")
 		purego.RegisterLibFunc(&ioHIDDeviceUnscheduleFromRunLoop, iokit, "IOHIDDeviceUnscheduleFromRunLoop")
 		purego.RegisterLibFunc(&ioHIDDeviceRegisterInputReportCallback, iokit, "IOHIDDeviceRegisterInputReportCallback")
+
+		darwinInputCB = purego.NewCallback(func(ctxHandle uintptr, _ int32, _ uintptr, _ int32, _ uint32, report *byte, reportLen int64) uintptr {
+			if reportLen <= 0 || report == nil {
+				return 0
+			}
+			val, ok := darwinDevices.Load(ctxHandle)
+			if !ok {
+				return 0
+			}
+			d := val.(*darwinDevice)
+			pkt := make([]byte, reportLen)
+			copy(pkt, unsafe.Slice(report, reportLen))
+			select {
+			case d.inCh <- pkt:
+			default:
+			}
+			return 0
+		})
 	})
 	return darwinInitErr
 }
 
 type osBackend struct{}
 
-func (osBackend) Enumerate() ([]DeviceInfo, error) {
+func forEachDarwinHIDService(fn func(dev uintptr, info DeviceInfo) (keepDevice bool, stop bool)) error {
 	if err := initDarwinHID(); err != nil {
-		return nil, err
+		return err
 	}
-	mgr := ioHIDManagerCreate(0, 0)
-	if mgr == 0 {
-		return nil, fmt.Errorf("hid: IOHIDManagerCreate failed")
+	matching := ioServiceMatching("IOHIDDevice")
+	if matching == 0 {
+		return fmt.Errorf("hid: IOServiceMatching(IOHIDDevice) failed")
 	}
-	defer func() {
-		ioHIDManagerClose(mgr, 0)
-		cfRelease(mgr)
-	}()
-	ioHIDManagerSetDeviceMatching(mgr, 0)
-	if rc := ioHIDManagerOpen(mgr, 0); rc != 0 {
-		return nil, fmt.Errorf("hid: IOHIDManagerOpen failed: 0x%x", uint32(rc))
+	var iter uint32
+	// IOServiceGetMatchingServices consumes one reference to matching.
+	if rc := ioServiceGetMatchingServices(0, matching, &iter); rc != 0 {
+		return fmt.Errorf("hid: IOServiceGetMatchingServices failed: 0x%x", uint32(rc))
 	}
-	set := ioHIDManagerCopyDevices(mgr)
-	if set == 0 {
-		return nil, nil
-	}
-	defer cfRelease(set)
-	count := cfSetGetCount(set)
-	if count <= 0 {
-		return nil, nil
-	}
-	devs := make([]uintptr, count)
-	cfSetGetValues(set, &devs[0])
+	defer ioObjectRelease(iter)
 
-	out := make([]DeviceInfo, 0, count)
-	for i, dev := range devs {
-		info := darwinDeviceInfo(dev, i)
-		out = append(out, info)
-	}
-	return out, nil
-}
-
-func (osBackend) Open(path string) (Device, error) {
-	if err := initDarwinHID(); err != nil {
-		return nil, err
-	}
-	mgr := ioHIDManagerCreate(0, 0)
-	if mgr == 0 {
-		return nil, fmt.Errorf("hid: IOHIDManagerCreate failed")
-	}
-	ioHIDManagerSetDeviceMatching(mgr, 0)
-	if rc := ioHIDManagerOpen(mgr, 0); rc != 0 {
-		cfRelease(mgr)
-		return nil, fmt.Errorf("hid: IOHIDManagerOpen failed: 0x%x", uint32(rc))
-	}
-	set := ioHIDManagerCopyDevices(mgr)
-	if set == 0 {
-		ioHIDManagerClose(mgr, 0)
-		cfRelease(mgr)
-		return nil, fmt.Errorf("%w: %s", ErrNotFound, path)
-	}
-	count := cfSetGetCount(set)
-	devs := make([]uintptr, count)
-	if count > 0 {
-		cfSetGetValues(set, &devs[0])
-	}
-	var target uintptr
-	var targetInfo DeviceInfo
-	for i, dev := range devs {
-		info := darwinDeviceInfo(dev, i)
-		if info.Path == path {
-			target = dev
-			targetInfo = info
+	for {
+		svc := ioIteratorNext(iter)
+		if svc == 0 {
+			break
+		}
+		var entryID uint64
+		_ = ioRegistryEntryGetRegistryEntryID(svc, &entryID)
+		dev := ioHIDDeviceCreate(0, svc)
+		ioObjectRelease(svc)
+		if dev == 0 {
+			continue
+		}
+		info := darwinDeviceInfo(dev, entryID)
+		keep, stop := fn(dev, info)
+		if !keep {
+			cfRelease(dev)
+		}
+		if stop {
 			break
 		}
 	}
-	cfRelease(set)
+	return nil
+}
+
+func (osBackend) Enumerate() ([]DeviceInfo, error) {
+	var out []DeviceInfo
+	err := forEachDarwinHIDService(func(_ uintptr, info DeviceInfo) (bool, bool) {
+		out = append(out, info)
+		return false, false
+	})
+	return out, err
+}
+
+func (osBackend) Open(path string) (Device, error) {
+	var target uintptr
+	var targetInfo DeviceInfo
+	err := forEachDarwinHIDService(func(dev uintptr, info DeviceInfo) (bool, bool) {
+		if info.Path == path {
+			target = dev
+			targetInfo = info
+			return true, true
+		}
+		return false, false
+	})
+	if err != nil {
+		return nil, err
+	}
 	if target == 0 {
-		ioHIDManagerClose(mgr, 0)
-		cfRelease(mgr)
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, path)
 	}
 	if rc := ioHIDDeviceOpen(target, 0); rc != 0 {
-		ioHIDManagerClose(mgr, 0)
-		cfRelease(mgr)
+		cfRelease(target)
 		return nil, fmt.Errorf("%w: IOHIDDeviceOpen 0x%x", ErrPermission, uint32(rc))
 	}
 
+	handle := darwinNextHandle.Add(1)
 	d := &darwinDevice{
-		mgr:    mgr,
-		dev:    target,
-		info:   targetInfo,
-		inCh:   make(chan []byte, 32),
-		doneCh: make(chan struct{}),
-		inBuf:  make([]byte, max(targetInfo.InputReportLen, 64)),
+		handle:   handle,
+		dev:      target,
+		info:     targetInfo,
+		inCh:     make(chan []byte, 32),
+		doneCh:   make(chan struct{}),
+		loopDone: make(chan struct{}),
+		inBuf:    make([]byte, max(targetInfo.InputReportLen, 64)),
 	}
+	darwinDevices.Store(handle, d)
 	d.startReadLoop()
 	return d, nil
 }
 
-func darwinDeviceInfo(dev uintptr, idx int) DeviceInfo {
+func darwinDeviceInfo(dev uintptr, entryID uint64) DeviceInfo {
 	vid := uint16(darwinIntProp(dev, "VendorID"))
 	pid := uint16(darwinIntProp(dev, "ProductID"))
-	locID := darwinIntProp(dev, "LocationID")
 	usagePage := uint16(darwinIntProp(dev, "PrimaryUsagePage"))
 	usage := uint16(darwinIntProp(dev, "PrimaryUsage"))
 	inLen := int(darwinIntProp(dev, "MaxInputReportSize"))
@@ -200,7 +220,7 @@ func darwinDeviceInfo(dev uintptr, idx int) DeviceInfo {
 	if outLen <= 0 {
 		outLen = 64
 	}
-	path := fmt.Sprintf("iokit://%04x:%04x/%x/%x:%x/%d", vid, pid, uint32(locID), usagePage, usage, idx)
+	path := fmt.Sprintf("iokit://%04x:%04x/%x/%x:%x", vid, pid, entryID, usagePage, usage)
 	return DeviceInfo{
 		Path:            path,
 		VendorID:        vid,
@@ -222,7 +242,7 @@ func darwinIntProp(dev uintptr, key string) int32 {
 	}
 	defer cfRelease(k)
 	prop := ioHIDDeviceGetProperty(dev, k)
-	if prop == 0 {
+	if prop == 0 || cfGetTypeID(prop) != cfNumberGetTypeID() {
 		return 0
 	}
 	var val int32
@@ -239,7 +259,7 @@ func darwinStrProp(dev uintptr, key string) string {
 	}
 	defer cfRelease(k)
 	prop := ioHIDDeviceGetProperty(dev, k)
-	if prop == 0 {
+	if prop == 0 || cfGetTypeID(prop) != cfStringGetTypeID() {
 		return ""
 	}
 	buf := make([]byte, 256)
@@ -255,41 +275,38 @@ func darwinStrProp(dev uintptr, key string) string {
 }
 
 type darwinDevice struct {
-	mu      sync.Mutex
-	mgr     uintptr
-	dev     uintptr
-	rl      uintptr
-	closed  bool
-	info    DeviceInfo
-	inBuf   []byte
-	inCh    chan []byte
-	doneCh  chan struct{}
+	mu       sync.Mutex
+	handle   uintptr
+	dev      uintptr
+	rl       uintptr
+	closed   bool
+	info     DeviceInfo
+	inBuf    []byte
+	inCh     chan []byte
+	doneCh   chan struct{}
+	loopDone chan struct{}
 }
 
 func (d *darwinDevice) startReadLoop() {
 	ready := make(chan struct{})
-	cb := purego.NewCallback(func(_ uintptr, _ int32, _ uintptr, _ int32, _ uint32, report *byte, reportLen int64) uintptr {
-		if reportLen > 0 && report != nil {
-			pkt := make([]byte, reportLen)
-			copy(pkt, unsafe.Slice(report, reportLen))
-			select {
-			case d.inCh <- pkt:
-			default:
-			}
-		}
-		return 0
-	})
 	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		defer close(d.loopDone)
+
 		rl := cfRunLoopGetCurrent()
 		d.mu.Lock()
 		d.rl = rl
 		d.mu.Unlock()
+
+		ioHIDDeviceRegisterInputReportCallback(d.dev, &d.inBuf[0], int64(len(d.inBuf)), darwinInputCB, d.handle)
 		ioHIDDeviceScheduleWithRunLoop(d.dev, rl, kCFRunLoopDefaultMode)
-		ioHIDDeviceRegisterInputReportCallback(d.dev, &d.inBuf[0], int64(len(d.inBuf)), cb, 0)
 		close(ready)
+
 		for {
 			select {
 			case <-d.doneCh:
+				ioHIDDeviceRegisterInputReportCallback(d.dev, &d.inBuf[0], int64(len(d.inBuf)), 0, 0)
 				ioHIDDeviceUnscheduleFromRunLoop(d.dev, rl, kCFRunLoopDefaultMode)
 				return
 			default:
@@ -348,14 +365,14 @@ func (d *darwinDevice) Close() error {
 	close(d.doneCh)
 	rl := d.rl
 	d.mu.Unlock()
+
 	if rl != 0 {
 		cfRunLoopStop(rl)
 	}
+	<-d.loopDone
+	darwinDevices.Delete(d.handle)
+
 	ioHIDDeviceClose(d.dev, 0)
-	ioHIDManagerClose(d.mgr, 0)
-	cfRelease(d.mgr)
+	cfRelease(d.dev)
 	return nil
 }
-
-// Keep strconv referenced if needed.
-var _ = strconv.Itoa
